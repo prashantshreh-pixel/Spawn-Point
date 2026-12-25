@@ -1,0 +1,60 @@
+# .NET build artifacts
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+*.dll
+*.exe
+*.pdb
+*.cache
+*.nupkg
+*.snupkg
+artifacts/
+publish/
+wwwroot/_framework/
+
+# Test results & coverage
+TestResults/
+*.trx
+*.coverage
+*.coveragexml
+coverage*.xml
+coverage*.json
+
+# Visual Studio / JetBrains / VS Code / Editor files
+.vs/
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.swp
+*.swo
+*~
+
+# Local environment & secret files
+.env
+.env.*
+appsettings.*.local.json
+*.secrets.json
+secrets.json
+*.pfx
+*.key
+*.pem
+*.crt
+
+# Logs & temporary files
+*.log
+*.tmp
+*.temp
+
+# OS junk
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/

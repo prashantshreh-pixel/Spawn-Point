@@ -1,0 +1,478 @@
+@page "/admin/pods"
+@inject LoungeApiClient ApiClient
+@inject NavigationManager Navigation
+@inject LoungeJsInterop JsInterop
+
+<PageTitle>Pods &amp; QR Studio // RESPAWN</PageTitle>
+
+<div class="no-print">
+    <div class="dashboard-toolbar">
+        <div class="toolbar-group">
+            <h1 class="section-title" style="margin: 0;">Pods &amp; QR Studio</h1>
+            <select class="form-select branch-select" value="@_branchFilter" @onchange="OnBranchFilterChangedAsync">
+                <option value="all">All Branches</option>
+                @foreach (var branch in _availableBranches)
+                {
+                    <option value="@branch">@branch.ToUpperInvariant()</option>
+                }
+            </select>
+        </div>
+
+        <div class="toolbar-group">
+            <button class="btn btn-sm" @onclick="PrintAllQrCardsAsync" disabled="@(_pods.Count == 0)">
+                Print All QR Cards (@_pods.Count)
+            </button>
+            <button class="btn btn-sm btn-cyan" @onclick="OpenCreateModal">
+                + Add New Pod
+            </button>
+        </div>
+    </div>
+
+    @if (!string.IsNullOrWhiteSpace(_error))
+    {
+        <div class="alert-banner alert-error">
+            <span>@_error</span>
+            <button class="btn btn-sm btn-ghost" @onclick="() => _error = null">Dismiss</button>
+        </div>
+    }
+
+    @if (!string.IsNullOrWhiteSpace(_notice))
+    {
+        <div class="alert-banner alert-success">
+            <span>@_notice</span>
+            <button class="btn btn-sm btn-ghost" @onclick="() => _notice = null">✕</button>
+        </div>
+    }
+
+    @if (_loading)
+    {
+        <div class="card flex-row">
+            <span class="spinner-inline"></span>
+            <span class="muted">Loading lounge pods &amp; generating offline QR codes...</span>
+        </div>
+    }
+    else if (_pods.Count == 0)
+    {
+        <div class="card" style="text-align: center; padding: 2.5rem;">
+            <h2 style="margin-top: 0;">No Pods Found</h2>
+            <p class="muted">Create your first console pod to auto-generate its MQTT TV power topic and table QR card.</p>
+            <button class="btn btn-cyan" @onclick="OpenCreateModal">+ Add First Pod</button>
+        </div>
+    }
+    else
+    {
+        <div class="pods-admin-grid">
+            @foreach (var pod in _pods)
+            {
+                var qrUrl = BuildQrUrl(pod.QrSlug);
+                var svg = GetQrSvg(pod.QrSlug, qrUrl);
+                var isConfirmingDelete = _confirmDeleteId == pod.Id;
+
+                <article class="pod-admin-card">
+                    <div class="pod-card-top">
+                        <div>
+                            <h2 class="pod-name">@pod.Name</h2>
+                            <div class="pod-meta-row">
+                                <span class="@DisplayFormatters.ConsoleBadgeClass(pod.ConsoleType)">
+                                    @DisplayFormatters.ConsoleLabel(pod.ConsoleType)
+                                </span>
+                                <span class="pod-rate">@DisplayFormatters.Currency(pod.HourlyRate)/hr</span>
+                                <span class="muted" style="font-size: 0.74rem;">@pod.BranchId / @pod.LocationId</span>
+                            </div>
+                        </div>
+
+                        <span class="@DisplayFormatters.PodStatusBadgeClass(pod.Status)">
+                            @DisplayFormatters.PodStatusLabel(pod.Status)
+                        </span>
+                    </div>
+
+                    <div class="qr-preview-row">
+                        <div class="qr-svg-box" title="Offline SVG QR for @qrUrl">
+                            @((MarkupString)svg)
+                        </div>
+                        <div style="min-width: 0; flex: 1;">
+                            <div class="form-label" style="margin-bottom: 0.2rem;">Customer QR Portal</div>
+                            <a href="/pod/@pod.QrSlug" target="_blank" style="font-size: 0.82rem; word-break: break-all;">
+                                /pod/@pod.QrSlug &nearr;
+                            </a>
+                            <div class="flex-row mt-1">
+                                <button class="btn btn-sm btn-ghost" @onclick="() => CopyQrUrlAsync(pod, qrUrl)">Copy URL</button>
+                                <button class="btn btn-sm" @onclick="() => PrintSingleQrCardAsync(pod.Id)">Print QR Card</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div>
+                        <div class="form-label" style="margin-bottom: 0.25rem;">TV Smart-Plug MQTT Topic (HDMI-CEC Safe)</div>
+                        <span class="code-chip">@pod.MqttTopic</span>
+                    </div>
+
+                    <div class="action-row" style="margin-top: auto;">
+                        <button class="btn btn-sm" @onclick="() => OpenEditModal(pod)">Edit Pod</button>
+
+                        @if (isConfirmingDelete)
+                        {
+                            <button class="btn btn-sm btn-rose-solid" disabled="@_saving" @onclick="() => DeletePodAsync(pod)">
+                                Confirm Delete
+                            </button>
+                            <button class="btn btn-sm btn-ghost" @onclick="() => _confirmDeleteId = null">
+                                Cancel
+                            </button>
+                        }
+                        else
+                        {
+                            <button class="btn btn-sm btn-rose" @onclick="() => _confirmDeleteId = pod.Id">Delete</button>
+                        }
+                    </div>
+                </article>
+            }
+        </div>
+    }
+
+    @if (_showModal)
+    {
+        <div class="modal-backdrop" @onclick="CloseModal">
+            <div class="modal-panel" @onclick:stopPropagation="true">
+                <div class="flex-between mb-2">
+                    <h2 style="margin: 0; font-family: var(--font-display);">
+                        @(_editingPodId.HasValue ? "Edit Pod" : "Create New Pod")
+                    </h2>
+                    <button class="btn btn-sm btn-ghost" @onclick="CloseModal">✕</button>
+                </div>
+
+                @if (!string.IsNullOrWhiteSpace(_modalError))
+                {
+                    <div class="alert-banner alert-error">
+                        <span>@_modalError</span>
+                    </div>
+                }
+
+                <EditForm Model="_form" OnValidSubmit="SavePodAsync">
+                    <div class="form-grid-2">
+                        <div>
+                            <label class="form-label" for="pod-name">Pod Name *</label>
+                            <InputText id="pod-name" class="form-control" @bind-Value="_form.Name" placeholder="e.g. Pod 06 - PS5 Arena" required />
+                        </div>
+
+                        <div>
+                            <label class="form-label" for="pod-console">Console Type</label>
+                            <InputSelect id="pod-console" class="form-select" @bind-Value="_form.ConsoleType">
+                                @foreach (var ct in Enum.GetValues<ConsoleType>())
+                                {
+                                    <option value="@ct">@DisplayFormatters.ConsoleLabel(ct)</option>
+                                }
+                            </InputSelect>
+                        </div>
+
+                        <div>
+                            <label class="form-label" for="pod-branch">Branch ID *</label>
+                            <InputText id="pod-branch" class="form-control" @bind-Value="_form.BranchId" placeholder="main" required />
+                        </div>
+
+                        <div>
+                            <label class="form-label" for="pod-location">Location / Zone ID *</label>
+                            <InputText id="pod-location" class="form-control" @bind-Value="_form.LocationId" placeholder="floor-1" required />
+                        </div>
+
+                        <div>
+                            <label class="form-label" for="pod-rate">Hourly Rate (USD)</label>
+                            <InputNumber id="pod-rate" class="form-control" @bind-Value="_form.HourlyRate" step="0.50" min="0" />
+                        </div>
+
+                        <div>
+                            <label class="form-label" for="pod-status">Status</label>
+                            <InputSelect id="pod-status" class="form-select" @bind-Value="_form.Status">
+                                @foreach (var st in Enum.GetValues<PodStatus>())
+                                {
+                                    <option value="@st">@DisplayFormatters.PodStatusLabel(st)</option>
+                                }
+                            </InputSelect>
+                        </div>
+                    </div>
+
+                    <div class="mt-2">
+                        <label class="form-label" for="pod-slug">QR Slug (Optional)</label>
+                        <InputText id="pod-slug" class="form-control" @bind-Value="_form.QrSlug" placeholder="Auto-generated from Pod Name if blank (e.g. pod-06-ps5)" />
+                        <div class="form-hint">Customer QR URL will be: <span class="mono">@(Navigation.BaseUri)pod/{qrSlug}</span></div>
+                    </div>
+
+                    <div class="mt-2">
+                        <label class="form-label" for="pod-mqtt">MQTT TV Smart-Plug Topic (Optional)</label>
+                        <InputText id="pod-mqtt" class="form-control" @bind-Value="_form.MqttTopic" placeholder="Auto-defaults to lounge/{branchId}/pod/{podId}/tv/power" />
+                        <div class="form-hint">Publishes "OFF" to TV plug (never console power) so HDMI-CEC puts consoles safely into Rest Mode.</div>
+                    </div>
+
+                    <div class="flex-row mt-2" style="justify-content: flex-end; margin-top: 1.25rem;">
+                        <button type="button" class="btn btn-ghost" @onclick="CloseModal">Cancel</button>
+                        <button type="submit" class="btn btn-cyan" disabled="@_saving">
+                            @(_saving ? "Saving..." : _editingPodId.HasValue ? "Save Changes" : "Create Pod")
+                        </button>
+                    </div>
+                </EditForm>
+            </div>
+        </div>
+    }
+</div>
+
+<!-- PRINT-ONLY QR CARD SHEET -->
+<section class="print-only-sheet" aria-label="Printable Pod QR Cards">
+    @{
+        var printPods = _printPodId.HasValue
+            ? _pods.Where(p => p.Id == _printPodId.Value).ToList()
+            : _pods;
+    }
+
+    <div class="print-qr-grid @(printPods.Count == 1 ? "single-card" : "")">
+        @foreach (var pod in printPods)
+        {
+            var qrUrl = BuildQrUrl(pod.QrSlug);
+            var svg = GetQrSvg(pod.QrSlug, qrUrl);
+
+            <div class="print-qr-card">
+                <div class="print-qr-brand">RESPAWN CONSOLE LOUNGE</div>
+                <div class="print-qr-name">@pod.Name</div>
+                <div class="print-qr-meta">
+                    @DisplayFormatters.ConsoleLabel(pod.ConsoleType) &bull; @DisplayFormatters.Currency(pod.HourlyRate)/hr &bull; @pod.BranchId.ToUpperInvariant()
+                </div>
+                <div class="print-qr-svg">
+                    @((MarkupString)svg)
+                </div>
+                <div class="print-qr-meta" style="font-weight: 700;">
+                    Scan to view live timer, request +30m/+1h &amp; order snacks!
+                </div>
+                <div class="print-qr-url">@qrUrl</div>
+            </div>
+        }
+    </div>
+</section>
+
+@code {
+    private readonly List<PodDto> _pods = new();
+    private readonly List<string> _availableBranches = new();
+    private readonly Dictionary<string, string> _svgCache = new(StringComparer.OrdinalIgnoreCase);
+
+    private string _branchFilter = "all";
+    private bool _loading = true;
+    private bool _saving = false;
+    private bool _showModal = false;
+    private Guid? _editingPodId;
+    private Guid? _confirmDeleteId;
+    private Guid? _printPodId;
+    private string? _error;
+    private string? _modalError;
+    private string? _notice;
+
+    private PodFormModel _form = new();
+
+    protected override async Task OnInitializedAsync()
+    {
+        await LoadPodsAsync();
+    }
+
+    private async Task LoadPodsAsync()
+    {
+        _loading = true;
+        _error = null;
+
+        try
+        {
+            var branchArg = _branchFilter == "all" ? null : _branchFilter;
+            var pods = await ApiClient.GetPodsAsync(branchArg);
+            _pods.Clear();
+            _pods.AddRange(pods);
+
+            if (_branchFilter == "all")
+            {
+                _availableBranches.Clear();
+                _availableBranches.AddRange(
+                    pods.Select(p => p.BranchId)
+                        .Where(b => !string.IsNullOrWhiteSpace(b))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .OrderBy(b => b, StringComparer.OrdinalIgnoreCase));
+            }
+        }
+        catch (Exception ex)
+        {
+            _error = $"Failed to load pods: {ex.Message}";
+        }
+        finally
+        {
+            _loading = false;
+        }
+    }
+
+    private async Task OnBranchFilterChangedAsync(ChangeEventArgs e)
+    {
+        _branchFilter = e.Value?.ToString() ?? "all";
+        await LoadPodsAsync();
+    }
+
+    private void OpenCreateModal()
+    {
+        _editingPodId = null;
+        _modalError = null;
+        _form = new PodFormModel
+        {
+            BranchId = _branchFilter == "all" ? "main" : _branchFilter,
+            LocationId = "floor-1",
+            ConsoleType = ConsoleType.PS5,
+            HourlyRate = 12.00m,
+            Status = PodStatus.Available
+        };
+        _showModal = true;
+    }
+
+    private void OpenEditModal(PodDto pod)
+    {
+        _editingPodId = pod.Id;
+        _modalError = null;
+        _form = new PodFormModel
+        {
+            BranchId = pod.BranchId,
+            LocationId = pod.LocationId,
+            Name = pod.Name,
+            ConsoleType = pod.ConsoleType,
+            HourlyRate = pod.HourlyRate,
+            QrSlug = pod.QrSlug,
+            MqttTopic = pod.MqttTopic,
+            Status = pod.Status
+        };
+        _showModal = true;
+    }
+
+    private void CloseModal()
+    {
+        _showModal = false;
+        _editingPodId = null;
+        _modalError = null;
+    }
+
+    private async Task SavePodAsync()
+    {
+        _saving = true;
+        _modalError = null;
+        _error = null;
+
+        try
+        {
+            if (_editingPodId.HasValue)
+            {
+                var updated = await ApiClient.UpdatePodAsync(_editingPodId.Value, new UpdatePodRequest
+                {
+                    BranchId = _form.BranchId,
+                    LocationId = _form.LocationId,
+                    Name = _form.Name,
+                    ConsoleType = _form.ConsoleType,
+                    HourlyRate = _form.HourlyRate,
+                    QrSlug = string.IsNullOrWhiteSpace(_form.QrSlug) ? null : _form.QrSlug.Trim(),
+                    MqttTopic = string.IsNullOrWhiteSpace(_form.MqttTopic) ? null : _form.MqttTopic.Trim(),
+                    Status = _form.Status
+                });
+
+                _notice = $"Updated pod \"{updated.Name}\".";
+            }
+            else
+            {
+                var created = await ApiClient.CreatePodAsync(new CreatePodRequest
+                {
+                    BranchId = _form.BranchId,
+                    LocationId = _form.LocationId,
+                    Name = _form.Name,
+                    ConsoleType = _form.ConsoleType,
+                    HourlyRate = _form.HourlyRate,
+                    QrSlug = string.IsNullOrWhiteSpace(_form.QrSlug) ? null : _form.QrSlug.Trim(),
+                    MqttTopic = string.IsNullOrWhiteSpace(_form.MqttTopic) ? null : _form.MqttTopic.Trim(),
+                    Status = _form.Status
+                });
+
+                _notice = $"Created pod \"{created.Name}\" with QR slug /pod/{created.QrSlug}.";
+            }
+
+            CloseModal();
+            await LoadPodsAsync();
+        }
+        catch (Exception ex)
+        {
+            _modalError = ex.Message;
+        }
+        finally
+        {
+            _saving = false;
+        }
+    }
+
+    private async Task DeletePodAsync(PodDto pod)
+    {
+        _saving = true;
+        _error = null;
+
+        try
+        {
+            await ApiClient.DeletePodAsync(pod.Id);
+            _confirmDeleteId = null;
+            _notice = $"Deleted pod \"{pod.Name}\".";
+            await LoadPodsAsync();
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _saving = false;
+        }
+    }
+
+    private async Task CopyQrUrlAsync(PodDto pod, string url)
+    {
+        var ok = await JsInterop.CopyToClipboardAsync(url);
+        _notice = ok
+            ? $"Copied QR URL for {pod.Name}: {url}"
+            : $"QR URL: {url}";
+    }
+
+    private async Task PrintSingleQrCardAsync(Guid podId)
+    {
+        _printPodId = podId;
+        StateHasChanged();
+        await Task.Delay(50);
+        await JsInterop.TriggerPrintAsync();
+    }
+
+    private async Task PrintAllQrCardsAsync()
+    {
+        _printPodId = null;
+        StateHasChanged();
+        await Task.Delay(50);
+        await JsInterop.TriggerPrintAsync();
+    }
+
+    private string BuildQrUrl(string qrSlug)
+    {
+        return $"{Navigation.BaseUri}pod/{Uri.EscapeDataString(qrSlug)}";
+    }
+
+    private string GetQrSvg(string qrSlug, string url)
+    {
+        var cacheKey = $"{qrSlug}|{url}";
+        if (!_svgCache.TryGetValue(cacheKey, out var svg))
+        {
+            svg = QrCodeSvgGenerator.GenerateInlineSvg(url, 2);
+            _svgCache[cacheKey] = svg;
+        }
+
+        return svg;
+    }
+
+    private sealed class PodFormModel
+    {
+        public string BranchId { get; set; } = "main";
+        public string LocationId { get; set; } = "floor-1";
+        public string Name { get; set; } = string.Empty;
+        public ConsoleType ConsoleType { get; set; } = ConsoleType.PS5;
+        public decimal HourlyRate { get; set; } = 12.00m;
+        public string? QrSlug { get; set; }
+        public string? MqttTopic { get; set; }
+        public PodStatus Status { get; set; } = PodStatus.Available;
+    }
+}

@@ -1,0 +1,29 @@
+@inherits LayoutComponentBase
+
+<div class="app-shell">
+    <header class="top-nav no-print">
+        <div class="top-nav-inner">
+            <a class="brand-link" href="/">
+                <span class="brand-dot"></span>
+                <span class="brand-title">RESPAWN</span>
+                <span class="brand-tag">LOUNGE OS</span>
+            </a>
+
+            <nav class="nav-links" aria-label="Primary Navigation">
+                <NavLink class="nav-pill" href="" Match="NavLinkMatch.All">
+                    Hub
+                </NavLink>
+                <NavLink class="nav-pill" href="admin" Match="NavLinkMatch.All">
+                    Reception POS
+                </NavLink>
+                <NavLink class="nav-pill" href="admin/pods">
+                    Pods &amp; QR Studio
+                </NavLink>
+            </nav>
+        </div>
+    </header>
+
+    <main class="page-container">
+        @Body
+    </main>
+</div>

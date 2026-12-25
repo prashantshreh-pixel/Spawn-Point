@@ -1,0 +1,824 @@
+@page "/pod/{QrSlug}"
+@layout CustomerLayout
+@implements IAsyncDisposable
+@inject LoungeApiClient ApiClient
+@inject LoungeHubClientService Hub
+@inject LoungeJsInterop JsInterop
+
+<PageTitle>@(_state is not null ? $"{_state.Pod.Name} // RESPAWN" : "Pod Portal // RESPAWN")</PageTitle>
+
+@if (_loading)
+{
+    <div class="card flex-row" style="justify-content: center; padding: 2rem;">
+        <span class="spinner-inline"></span>
+        <span class="muted">Connecting to your gaming pod...</span>
+    </div>
+}
+else if (_notFound)
+{
+    <div class="card" style="text-align: center; padding: 2rem;">
+        <h1 style="margin-top: 0; font-family: var(--font-display);">Pod Not Found</h1>
+        <p class="muted">We couldn't find a gaming pod matching QR code <span class="code-chip">@QrSlug</span>.</p>
+        <p class="form-hint">Please ask reception to check your pod QR card.</p>
+    </div>
+}
+else if (!string.IsNullOrWhiteSpace(_fatalError))
+{
+    <div class="alert-banner alert-error">
+        <span>@_fatalError</span>
+        <button class="btn btn-sm" @onclick="ReloadStateAsync">Retry</button>
+    </div>
+}
+else if (_state is not null)
+{
+    var pod = _state.Pod;
+    var session = _state.ActiveSession;
+    var isActive = session is not null && session.Status == SessionStatus.Active;
+    var remaining = GetRemainingTime(session);
+    var isFiveMinWarning = isActive && (pod.Status == PodStatus.EndingSoon
+                                        || session!.FiveMinuteWarningSent
+                                        || (remaining > TimeSpan.Zero && remaining <= TimeSpan.FromMinutes(5)));
+
+    <!-- Pod Identity Header -->
+    <div class="flex-between mb-2">
+        <div>
+            <h1 style="margin: 0; font-family: var(--font-display); font-size: 1.35rem;">@pod.Name</h1>
+            <div class="pod-meta-row">
+                <span class="@DisplayFormatters.ConsoleBadgeClass(pod.ConsoleType)">
+                    @DisplayFormatters.ConsoleLabel(pod.ConsoleType)
+                </span>
+                <span class="pod-rate">@DisplayFormatters.Currency(pod.HourlyRate)/hr</span>
+            </div>
+        </div>
+        <div style="text-align: right;">
+            <span class="badge @(_hubState == HubConnectionState.Connected ? "badge-available" : "badge-amber")">
+                <span class="status-dot @(_hubState == HubConnectionState.Connected ? "status-dot-live" : "status-dot-warn")"></span>
+                @(_hubState == HubConnectionState.Connected ? "LIVE" : "SYNCING")
+            </span>
+        </div>
+    </div>
+
+    @if (!string.IsNullOrWhiteSpace(_actionError))
+    {
+        <div class="alert-banner alert-error">
+            <span>@_actionError</span>
+            <button class="btn btn-sm btn-ghost" @onclick="() => _actionError = null">✕</button>
+        </div>
+    }
+
+    @if (!string.IsNullOrWhiteSpace(_toastMessage))
+    {
+        <div class="alert-banner alert-success">
+            <span>@_toastMessage</span>
+            <button class="btn btn-sm btn-ghost" @onclick="() => _toastMessage = null">✕</button>
+        </div>
+    }
+
+    @if (isActive && session is not null)
+    {
+        <!-- 5-Minute Warning Banner -->
+        @if (isFiveMinWarning)
+        {
+            <div class="alert-banner alert-warning-pulse" style="flex-direction: column; align-items: stretch; gap: 0.5rem;">
+                <div style="font-weight: 700;">
+                    5-MINUTE WARNING — SESSION ENDING SOON
+                </div>
+                <div style="font-size: 0.85rem;">
+                    @(string.IsNullOrWhiteSpace(_warningBannerMessage)
+                        ? "Less than 5 minutes left! Save your game or tap below to request extra time before the TV enters Rest Mode."
+                        : _warningBannerMessage)
+                </div>
+            </div>
+        }
+
+        <!-- Giant Live Countdown Timer + Running Tab -->
+        <section class="giant-timer-card @(isFiveMinWarning ? "ending" : "")">
+            <div class="muted" style="font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.14em;">
+                @(isFiveMinWarning ? "TIME ALMOST UP" : "SESSION TIME REMAINING")
+            </div>
+
+            <div class="giant-timer-digits @(isFiveMinWarning ? "ending" : "")">
+                @DisplayFormatters.FormatCountdown(remaining)
+            </div>
+
+            <div class="muted" style="font-size: 0.82rem;">
+                Ends at <strong>@DisplayFormatters.FormatLocalClock(session.ScheduledEndTimeUtc)</strong>
+            </div>
+
+            <div class="progress-track" style="margin-top: 0.85rem;">
+                <div class="progress-fill @(isFiveMinWarning ? "ending" : "")" style="width: @GetRemainingPercentage(session)%;"></div>
+            </div>
+
+            <div class="tab-breakdown-grid">
+                <div class="tab-mini-box">
+                    <div class="tab-mini-label">Gaming</div>
+                    <div class="tab-mini-val">@DisplayFormatters.Currency(_state.SessionGamingAmount)</div>
+                </div>
+                <div class="tab-mini-box">
+                    <div class="tab-mini-label">Snacks</div>
+                    <div class="tab-mini-val">@DisplayFormatters.Currency(_state.SessionOrdersTotal)</div>
+                </div>
+                <div class="tab-mini-box" style="border-color: rgba(52, 211, 153, 0.35);">
+                    <div class="tab-mini-label">Total Tab</div>
+                    <div class="tab-mini-val" style="color: var(--emerald);">@DisplayFormatters.Currency(_state.RunningTabTotal)</div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Extend Time Request Card -->
+        <section class="card mb-2">
+            <div class="flex-between mb-1">
+                <h2 class="section-title" style="font-size: 1rem;">Need More Time?</h2>
+                <span class="muted" style="font-size: 0.76rem;">Sent straight to reception</span>
+            </div>
+
+            @{
+                var hasPendingExt = _state.ExtensionRequests.Any(r => r.Status == ExtensionRequestStatus.Pending);
+            }
+
+            <div class="action-row mt-1">
+                <button class="btn btn-cyan btn-lg" disabled="@(_submittingExtension || hasPendingExt)" @onclick="() => RequestExtensionAsync(30)">
+                    +30m Extend (+@DisplayFormatters.Currency(DisplayFormatters.EstimateExtensionCost(pod.HourlyRate, 30)))
+                </button>
+                <button class="btn btn-amber btn-lg" disabled="@(_submittingExtension || hasPendingExt)" @onclick="() => RequestExtensionAsync(60)">
+                    +1h Extend (+@DisplayFormatters.Currency(DisplayFormatters.EstimateExtensionCost(pod.HourlyRate, 60)))
+                </button>
+            </div>
+
+            @if (_state.ExtensionRequests.Count > 0)
+            {
+                <div style="display: flex; flex-direction: column; gap: 0.45rem; margin-top: 0.85rem;">
+                    @foreach (var req in _state.ExtensionRequests.Take(4))
+                    {
+                        <div class="card-subtle flex-between" style="padding: 0.55rem 0.75rem;">
+                            <div>
+                                <strong>+@DisplayFormatters.FormatDurationLabel(req.RequestedMinutes)</strong>
+                                <span class="muted" style="font-size: 0.78rem; margin-left: 0.4rem;">
+                                    (@DisplayFormatters.Currency(req.EstimatedAdditionalCost))
+                                </span>
+                            </div>
+                            <span class="@DisplayFormatters.ExtensionStatusBadgeClass(req.Status)">
+                                @GetExtensionFeedbackLabel(req.Status)
+                            </span>
+                        </div>
+                    }
+                </div>
+            }
+        </section>
+
+        <!-- Your Orders Live Tracker -->
+        @if (_state.SessionOrders.Count > 0)
+        {
+            <section class="card mb-2">
+                <div class="flex-between mb-1">
+                    <h2 class="section-title" style="font-size: 1rem;">Your Orders</h2>
+                    <span class="badge badge-active">@_state.SessionOrders.Count</span>
+                </div>
+
+                <div style="display: flex; flex-direction: column; gap: 0.55rem; margin-top: 0.5rem;">
+                    @foreach (var ord in _state.SessionOrders)
+                    {
+                        <div class="card-subtle" style="padding: 0.65rem 0.8rem;">
+                            <div class="flex-between">
+                                <strong>@ord.Quantity&times; @ord.ItemName</strong>
+                                <span class="@DisplayFormatters.OrderStatusBadgeClass(ord.Status)">@ord.Status</span>
+                            </div>
+                            @if (!string.IsNullOrWhiteSpace(ord.Notes))
+                            {
+                                <div class="form-hint" style="color: #fde68a;">Note: @ord.Notes</div>
+                            }
+                            <div class="flex-between mt-1" style="font-size: 0.78rem;">
+                                <span class="muted">Ordered @DisplayFormatters.FormatLocalClock(ord.CreatedAtUtc)</span>
+                                <span class="mono" style="color: var(--emerald); font-weight: 700;">@DisplayFormatters.Currency(ord.TotalPrice)</span>
+                            </div>
+                        </div>
+                    }
+                </div>
+            </section>
+        }
+
+        <!-- Drinks & Snacks Ordering Menu -->
+        <section>
+            <div class="section-header">
+                <h2 class="section-title">Drinks &amp; Snacks Menu</h2>
+                <span class="muted" style="font-size: 0.78rem;">Added to pod tab</span>
+            </div>
+
+            @RenderCategoryChips()
+
+            <div class="menu-list">
+                @foreach (var item in GetFilteredMenuItems())
+                {
+                    var qty = GetQuantity(item.Id);
+                    var note = GetNote(item.Id);
+                    var ordering = _orderingItemIds.Contains(item.Id);
+
+                    <div class="menu-item-card">
+                        <div class="flex-between">
+                            <div>
+                                <div style="font-weight: 700;">@item.Name</div>
+                                @if (!string.IsNullOrWhiteSpace(item.Description))
+                                {
+                                    <div class="muted" style="font-size: 0.8rem;">@item.Description</div>
+                                }
+                            </div>
+                            <div class="mono" style="font-weight: 800; color: var(--cyan); font-size: 1rem;">
+                                @DisplayFormatters.Currency(item.Price)
+                            </div>
+                        </div>
+
+                        <div class="mt-1">
+                            <input type="text"
+                                   class="form-control"
+                                   style="padding: 0.4rem 0.65rem; font-size: 0.82rem;"
+                                   placeholder="Optional note (e.g. extra ice, spicy...)"
+                                   value="@note"
+                                   @onchange="e => SetNote(item.Id, e.Value?.ToString())" />
+                        </div>
+
+                        <div class="flex-between mt-1">
+                            <div class="qty-stepper">
+                                <button type="button" class="qty-btn" @onclick="() => AdjustQuantity(item.Id, -1)">&minus;</button>
+                                <span class="qty-val">@qty</span>
+                                <button type="button" class="qty-btn" @onclick="() => AdjustQuantity(item.Id, 1)">+</button>
+                            </div>
+
+                            <button class="btn btn-emerald" disabled="@ordering" @onclick="() => PlaceOrderAsync(item)">
+                                @(ordering ? "Ordering..." : $"Add to Tab • {DisplayFormatters.Currency(item.Price * qty)}")
+                            </button>
+                        </div>
+                    </div>
+                }
+            </div>
+        </section>
+    }
+    else
+    {
+        <!-- IDLE STATE (Available or Maintenance) -->
+        <section class="card mb-2" style="text-align: center; padding: 1.85rem 1.25rem;">
+            <span class="@DisplayFormatters.PodStatusBadgeClass(pod.Status)" style="margin-bottom: 0.75rem;">
+                @(pod.Status == PodStatus.Maintenance ? "Under Maintenance" : "Pod Available")
+            </span>
+
+            <h2 style="margin: 0.35rem 0 0.5rem; font-family: var(--font-display); font-size: 1.55rem;">
+                @(pod.Status == PodStatus.Maintenance ? "This Pod Is Offline" : "Ready to Play!")
+            </h2>
+
+            <p class="muted" style="margin: 0 0 1rem; font-size: 0.92rem;">
+                @if (pod.Status == PodStatus.Maintenance)
+                {
+                    <span>This gaming station is currently undergoing maintenance. Please ask reception for an available pod.</span>
+                }
+                else
+                {
+                    <span>
+                        Head to <strong>Reception</strong> to start your session on <strong>@pod.Name</strong>
+                        (@DisplayFormatters.Currency(pod.HourlyRate)/hr). Keep this page open — your live countdown timer will start automatically!
+                    </span>
+                }
+            </p>
+
+            <div class="card-subtle" style="display: inline-flex; align-items: center; gap: 0.55rem; padding: 0.5rem 0.9rem;">
+                <span class="status-dot status-dot-live"></span>
+                <span style="font-size: 0.8rem;">Listening live for session activation</span>
+            </div>
+        </section>
+
+        <!-- Browse-Only Menu Preview -->
+        <section>
+            <div class="section-header">
+                <h2 class="section-title">Drinks &amp; Snacks Preview</h2>
+                <span class="muted" style="font-size: 0.76rem;">Start session to order</span>
+            </div>
+
+            @RenderCategoryChips()
+
+            <div class="menu-list">
+                @foreach (var item in GetFilteredMenuItems())
+                {
+                    <div class="menu-item-card">
+                        <div class="flex-between">
+                            <div>
+                                <div style="font-weight: 700;">@item.Name</div>
+                                @if (!string.IsNullOrWhiteSpace(item.Description))
+                                {
+                                    <div class="muted" style="font-size: 0.8rem;">@item.Description</div>
+                                }
+                            </div>
+                            <div class="mono" style="font-weight: 800; color: var(--cyan);">
+                                @DisplayFormatters.Currency(item.Price)
+                            </div>
+                        </div>
+                    </div>
+                }
+            </div>
+        </section>
+    }
+}
+
+@code {
+    [Parameter]
+    public string QrSlug { get; set; } = string.Empty;
+
+    private PodQrStateDto? _state;
+    private string? _loadedSlug;
+    private Guid? _joinedPodId;
+
+    private bool _loading = true;
+    private bool _notFound = false;
+    private bool _submittingExtension = false;
+    private string? _fatalError;
+    private string? _actionError;
+    private string? _toastMessage;
+    private string? _warningBannerMessage;
+    private string _selectedCategory = "All";
+
+    private readonly Dictionary<Guid, int> _itemQuantities = new();
+    private readonly Dictionary<Guid, string> _itemNotes = new();
+    private readonly HashSet<Guid> _orderingItemIds = new();
+
+    private TimeSpan _serverClockOffset = TimeSpan.Zero;
+    private CancellationTokenSource? _timerCts;
+    private HubConnectionState _hubState = HubConnectionState.Disconnected;
+    private bool _hubSubscribed;
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (string.Equals(_loadedSlug, QrSlug, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (!_hubSubscribed)
+        {
+            SubscribeHubEvents();
+            _hubSubscribed = true;
+            StartLocalTicker();
+        }
+
+        _loadedSlug = QrSlug;
+        _warningBannerMessage = null;
+        _actionError = null;
+        _toastMessage = null;
+
+        await ReloadStateAsync();
+    }
+
+    private RenderFragment RenderCategoryChips() => __builder =>
+    {
+        if (_state is null) return;
+
+        var categories = _state.MenuItems
+            .Select(m => m.Category)
+            .Where(c => !string.IsNullOrWhiteSpace(c))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(c => c, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        <div class="category-chips">
+            <button type="button" class="chip @(_selectedCategory == "All" ? "active" : "")" @onclick='() => _selectedCategory = "All"'>
+                All
+            </button>
+            @foreach (var cat in categories)
+            {
+                <button type="button" class="chip @(string.Equals(_selectedCategory, cat, StringComparison.OrdinalIgnoreCase) ? "active" : "")" @onclick="() => _selectedCategory = cat">
+                    @cat
+                </button>
+            }
+        </div>
+    };
+
+    private IEnumerable<MenuItemDto> GetFilteredMenuItems()
+    {
+        if (_state is null) return Enumerable.Empty<MenuItemDto>();
+
+        if (_selectedCategory == "All")
+        {
+            return _state.MenuItems;
+        }
+
+        return _state.MenuItems.Where(m => string.Equals(m.Category, _selectedCategory, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private void SubscribeHubEvents()
+    {
+        Hub.ConnectionStateChanged += HandleConnectionStateChanged;
+        Hub.PodStatusChanged += HandlePodStatusChanged;
+        Hub.CountdownSync += HandleCountdownSync;
+        Hub.FiveMinuteWarning += HandleFiveMinuteWarning;
+        Hub.OrderReceived += HandleOrderUpdated;
+        Hub.OrderStatusChanged += HandleOrderUpdated;
+        Hub.ExtensionRequested += HandleExtensionUpdated;
+        Hub.ExtensionResolved += HandleExtensionUpdated;
+    }
+
+    private async Task ReloadStateAsync()
+    {
+        _loading = _state is null;
+        _notFound = false;
+        _fatalError = null;
+
+        try
+        {
+            var nextState = await ApiClient.GetPodQrStateAsync(QrSlug);
+            if (nextState is null)
+            {
+                _state = null;
+                _notFound = true;
+                return;
+            }
+
+            _state = nextState;
+            UpdateClockOffset(nextState.ServerUtcNow);
+
+            await EnsurePodGroupJoinedAsync(nextState.Pod.Id);
+        }
+        catch (Exception ex)
+        {
+            _fatalError = $"Unable to load pod status: {ex.Message}";
+        }
+        finally
+        {
+            _loading = false;
+        }
+    }
+
+    private async Task EnsurePodGroupJoinedAsync(Guid podId)
+    {
+        try
+        {
+            await Hub.EnsureConnectedAsync();
+            _hubState = Hub.ConnectionState;
+
+            if (_joinedPodId.HasValue && _joinedPodId.Value != podId)
+            {
+                await Hub.LeavePodGroupAsync(_joinedPodId.Value);
+            }
+
+            if (!_joinedPodId.HasValue || _joinedPodId.Value != podId)
+            {
+                await Hub.JoinPodGroupAsync(podId);
+                _joinedPodId = podId;
+            }
+        }
+        catch
+        {
+            _hubState = Hub.ConnectionState;
+        }
+    }
+
+    private async Task RequestExtensionAsync(int requestedMinutes)
+    {
+        if (_state is null || _submittingExtension) return;
+
+        _submittingExtension = true;
+        _actionError = null;
+        _toastMessage = null;
+
+        try
+        {
+            var created = await ApiClient.CreateQrExtensionRequestAsync(
+                QrSlug,
+                new CreateExtensionRequestDto { RequestedMinutes = requestedMinutes });
+
+            UpsertExtensionRequest(created);
+            _toastMessage = $"Requested +{DisplayFormatters.FormatDurationLabel(requestedMinutes)}! Waiting for reception approval.";
+        }
+        catch (Exception ex)
+        {
+            _actionError = ex.Message;
+        }
+        finally
+        {
+            _submittingExtension = false;
+        }
+    }
+
+    private async Task PlaceOrderAsync(MenuItemDto item)
+    {
+        if (_state is null || !_orderingItemIds.Add(item.Id)) return;
+
+        _actionError = null;
+        _toastMessage = null;
+
+        try
+        {
+            var qty = GetQuantity(item.Id);
+            var note = GetNote(item.Id);
+
+            var order = await ApiClient.CreateOrderAsync(new CreateOrderRequest
+            {
+                PodId = _state.Pod.Id,
+                QrSlug = QrSlug,
+                MenuItemId = item.Id,
+                Quantity = qty,
+                Notes = string.IsNullOrWhiteSpace(note) ? null : note.Trim()
+            });
+
+            UpsertOrder(order);
+            RecalculateTotals();
+            _itemQuantities[item.Id] = 1;
+            _itemNotes[item.Id] = string.Empty;
+            _toastMessage = $"Added {order.Quantity}x {order.ItemName} to your pod tab!";
+        }
+        catch (Exception ex)
+        {
+            _actionError = ex.Message;
+        }
+        finally
+        {
+            _orderingItemIds.Remove(item.Id);
+        }
+    }
+
+    private void StartLocalTicker()
+    {
+        _timerCts = new CancellationTokenSource();
+        var token = _timerCts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+            try
+            {
+                while (await timer.WaitForNextTickAsync(token))
+                {
+                    if (_state?.ActiveSession is not null)
+                    {
+                        await InvokeAsync(StateHasChanged);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Disposed cleanly.
+            }
+        }, token);
+    }
+
+    private void HandleConnectionStateChanged(HubConnectionState state)
+    {
+        _ = InvokeAsync(() =>
+        {
+            _hubState = state;
+            StateHasChanged();
+        });
+    }
+
+    private void HandlePodStatusChanged(PodStatusChangedDto dto)
+    {
+        if (_state is null || dto.PodId != _state.Pod.Id) return;
+
+        _ = InvokeAsync(async () =>
+        {
+            UpdateClockOffset(dto.ServerUtcNow);
+
+            var wasIdle = _state.ActiveSession is null;
+            var isNowActive = dto.ActiveSession is not null;
+
+            if (wasIdle != isNowActive)
+            {
+                // Full state refresh when transitioning between Idle <-> Active so menu/orders/extensions stay synced.
+                await ReloadStateAsync();
+                StateHasChanged();
+                return;
+            }
+
+            _state.Pod.Name = dto.PodName;
+            _state.Pod.Status = dto.Status;
+            _state.Pod.ActiveSession = dto.ActiveSession;
+            _state.Pod.CurrentTabTotal = dto.CurrentTabTotal;
+            _state.ActiveSession = dto.ActiveSession;
+
+            if (dto.ActiveSession is not null)
+            {
+                _state.SessionGamingAmount = dto.ActiveSession.TotalAmount;
+                _state.SessionOrdersTotal = dto.ActiveSession.OrdersTotal;
+                _state.RunningTabTotal = dto.ActiveSession.TabTotal;
+                if (!dto.ActiveSession.FiveMinuteWarningSent)
+                {
+                    _warningBannerMessage = null;
+                }
+            }
+            else
+            {
+                _state.SessionGamingAmount = 0m;
+                _state.SessionOrdersTotal = 0m;
+                _state.RunningTabTotal = 0m;
+                _warningBannerMessage = null;
+            }
+
+            StateHasChanged();
+        });
+    }
+
+    private void HandleCountdownSync(CountdownSyncDto dto)
+    {
+        if (_state is null || dto.PodId != _state.Pod.Id) return;
+
+        _ = InvokeAsync(() =>
+        {
+            UpdateClockOffset(dto.ServerUtcNow);
+            _state.Pod.Status = dto.PodStatus;
+
+            if (_state.ActiveSession is not null && _state.ActiveSession.Id == dto.GameSessionId)
+            {
+                _state.ActiveSession.StartTimeUtc = dto.StartTimeUtc;
+                _state.ActiveSession.ScheduledEndTimeUtc = dto.ScheduledEndTimeUtc;
+                _state.ActiveSession.FiveMinuteWarningSent = dto.FiveMinuteWarningSent;
+                _state.ActiveSession.ServerUtcNow = dto.ServerUtcNow;
+            }
+
+            StateHasChanged();
+        });
+    }
+
+    private void HandleFiveMinuteWarning(FiveMinuteWarningDto dto)
+    {
+        if (_state is null || dto.PodId != _state.Pod.Id) return;
+
+        _ = InvokeAsync(async () =>
+        {
+            UpdateClockOffset(dto.ServerUtcNow);
+            _state.Pod.Status = PodStatus.EndingSoon;
+            _warningBannerMessage = dto.Message;
+
+            if (_state.ActiveSession is not null)
+            {
+                _state.ActiveSession.ScheduledEndTimeUtc = dto.ScheduledEndTimeUtc;
+                _state.ActiveSession.FiveMinuteWarningSent = true;
+            }
+
+            await JsInterop.PlayChimeAsync("warning");
+            StateHasChanged();
+        });
+    }
+
+    private void HandleOrderUpdated(PodOrderDto order)
+    {
+        if (_state is null || order.PodId != _state.Pod.Id) return;
+
+        _ = InvokeAsync(() =>
+        {
+            if (_state.ActiveSession is null || order.GameSessionId != _state.ActiveSession.Id)
+            {
+                return;
+            }
+
+            UpsertOrder(order);
+            RecalculateTotals();
+            StateHasChanged();
+        });
+    }
+
+    private void HandleExtensionUpdated(ExtensionRequestDto req)
+    {
+        if (_state is null || req.PodId != _state.Pod.Id) return;
+
+        _ = InvokeAsync(() =>
+        {
+            if (_state.ActiveSession is null || req.GameSessionId != _state.ActiveSession.Id)
+            {
+                return;
+            }
+
+            UpsertExtensionRequest(req);
+
+            if (req.Status == ExtensionRequestStatus.Approved)
+            {
+                _toastMessage = $"Reception approved +{DisplayFormatters.FormatDurationLabel(req.RequestedMinutes)}! Your countdown has been extended.";
+                _warningBannerMessage = null;
+            }
+            else if (req.Status == ExtensionRequestStatus.Declined)
+            {
+                _actionError = $"Your +{DisplayFormatters.FormatDurationLabel(req.RequestedMinutes)} extension request was declined by reception.";
+            }
+
+            StateHasChanged();
+        });
+    }
+
+    private void UpsertOrder(PodOrderDto order)
+    {
+        if (_state is null) return;
+        var idx = _state.SessionOrders.FindIndex(o => o.Id == order.Id);
+        if (idx >= 0)
+        {
+            _state.SessionOrders[idx] = order;
+        }
+        else
+        {
+            _state.SessionOrders.Insert(0, order);
+        }
+    }
+
+    private void UpsertExtensionRequest(ExtensionRequestDto req)
+    {
+        if (_state is null) return;
+        var idx = _state.ExtensionRequests.FindIndex(r => r.Id == req.Id);
+        if (idx >= 0)
+        {
+            _state.ExtensionRequests[idx] = req;
+        }
+        else
+        {
+            _state.ExtensionRequests.Insert(0, req);
+        }
+    }
+
+    private void RecalculateTotals()
+    {
+        if (_state is null) return;
+        var ordersSum = _state.SessionOrders
+            .Where(o => o.Status != OrderStatus.Cancelled)
+            .Sum(o => o.TotalPrice);
+
+        _state.SessionOrdersTotal = ordersSum;
+        _state.RunningTabTotal = _state.SessionGamingAmount + ordersSum;
+    }
+
+    private int GetQuantity(Guid menuItemId) => _itemQuantities.TryGetValue(menuItemId, out var q) ? q : 1;
+
+    private void AdjustQuantity(Guid menuItemId, int delta)
+    {
+        var current = GetQuantity(menuItemId);
+        _itemQuantities[menuItemId] = Math.Clamp(current + delta, 1, 20);
+    }
+
+    private string GetNote(Guid menuItemId) => _itemNotes.TryGetValue(menuItemId, out var n) ? n : string.Empty;
+
+    private void SetNote(Guid menuItemId, string? value)
+    {
+        _itemNotes[menuItemId] = value ?? string.Empty;
+    }
+
+    private void UpdateClockOffset(DateTime serverUtcNow)
+    {
+        if (serverUtcNow != default)
+        {
+            _serverClockOffset = DisplayFormatters.EnsureUtc(serverUtcNow) - DateTime.UtcNow;
+        }
+    }
+
+    private DateTime CurrentServerUtc => DateTime.UtcNow + _serverClockOffset;
+
+    private TimeSpan GetRemainingTime(ActiveSessionDto? session)
+    {
+        if (session is null) return TimeSpan.Zero;
+        var remaining = DisplayFormatters.EnsureUtc(session.ScheduledEndTimeUtc) - CurrentServerUtc;
+        return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+    }
+
+    private int GetRemainingPercentage(ActiveSessionDto session)
+    {
+        var start = DisplayFormatters.EnsureUtc(session.StartTimeUtc);
+        var end = DisplayFormatters.EnsureUtc(session.ScheduledEndTimeUtc);
+        var total = (end - start).TotalSeconds;
+        if (total <= 0) return 0;
+
+        var remaining = Math.Max(0, (end - CurrentServerUtc).TotalSeconds);
+        return (int)Math.Round(Math.Clamp(remaining / total * 100.0, 0, 100));
+    }
+
+    private static string GetExtensionFeedbackLabel(ExtensionRequestStatus status) => status switch
+    {
+        ExtensionRequestStatus.Pending => "Pending Approval...",
+        ExtensionRequestStatus.Approved => "Approved",
+        ExtensionRequestStatus.Declined => "Declined",
+        _ => status.ToString()
+    };
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_timerCts is not null)
+        {
+            await _timerCts.CancelAsync();
+            _timerCts.Dispose();
+            _timerCts = null;
+        }
+
+        if (_hubSubscribed)
+        {
+            Hub.ConnectionStateChanged -= HandleConnectionStateChanged;
+            Hub.PodStatusChanged -= HandlePodStatusChanged;
+            Hub.CountdownSync -= HandleCountdownSync;
+            Hub.FiveMinuteWarning -= HandleFiveMinuteWarning;
+            Hub.OrderReceived -= HandleOrderUpdated;
+            Hub.OrderStatusChanged -= HandleOrderUpdated;
+            Hub.ExtensionRequested -= HandleExtensionUpdated;
+            Hub.ExtensionResolved -= HandleExtensionUpdated;
+        }
+
+        if (_joinedPodId.HasValue)
+        {
+            try
+            {
+                await Hub.LeavePodGroupAsync(_joinedPodId.Value);
+            }
+            catch
+            {
+                // Safe cleanup.
+            }
+        }
+    }
+}

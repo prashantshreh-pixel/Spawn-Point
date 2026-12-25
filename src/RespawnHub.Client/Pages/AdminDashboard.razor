@@ -1,0 +1,960 @@
+@page "/admin"
+@implements IAsyncDisposable
+@inject LoungeApiClient ApiClient
+@inject LoungeHubClientService Hub
+@inject LoungeJsInterop JsInterop
+
+<PageTitle>Reception POS // RESPAWN</PageTitle>
+
+<div class="dashboard-toolbar">
+    <div class="toolbar-group">
+        <label class="form-label" style="margin: 0;" for="branch-filter">Branch</label>
+        <select id="branch-filter" class="form-select branch-select" value="@_selectedBranch" @onchange="OnBranchChangedAsync">
+            <option value="all">All Branches</option>
+            @foreach (var branch in _availableBranches)
+            {
+                <option value="@branch">@branch.ToUpperInvariant()</option>
+            }
+        </select>
+
+        <span class="badge @GetConnectionBadgeClass()">
+            <span class="status-dot @GetConnectionDotClass()"></span>
+            @GetConnectionLabel()
+        </span>
+    </div>
+
+    <div class="toolbar-group">
+        <button class="btn btn-sm @(_isMuted ? "btn-ghost" : "btn-amber")" @onclick="ToggleMuteAsync" title="Toggle incoming order &amp; 5-minute warning audio chimes">
+            @(_isMuted ? "Chimes Muted" : "Chimes Active")
+        </button>
+
+        <button class="btn btn-sm btn-ghost" @onclick="ReloadDashboardAsync" disabled="@_loading">
+            Refresh
+        </button>
+
+        <a class="btn btn-sm btn-cyan" href="/admin/pods">
+            Pods &amp; QR Cards
+        </a>
+    </div>
+</div>
+
+@if (!string.IsNullOrWhiteSpace(_error))
+{
+    <div class="alert-banner alert-error">
+        <span>@_error</span>
+        <button class="btn btn-sm btn-ghost" @onclick="() => _error = null">Dismiss</button>
+    </div>
+}
+
+@if (_recentWarnings.Count > 0)
+{
+    <div class="alert-banner alert-warning-pulse">
+        <div>
+            <strong>5-Minute Warning:</strong>
+            @string.Join(" • ", _recentWarnings.Select(w => $"{w.PodName} ({DisplayFormatters.FormatCountdown(TimeSpan.FromSeconds(w.RemainingSeconds))} left)"))
+        </div>
+        <button class="btn btn-sm btn-ghost" @onclick="() => _recentWarnings.Clear()">Acknowledge</button>
+    </div>
+}
+
+@if (!string.IsNullOrWhiteSpace(_toastMessage))
+{
+    <div class="alert-banner alert-success">
+        <span>@_toastMessage</span>
+        <button class="btn btn-sm btn-ghost" @onclick="() => _toastMessage = null">✕</button>
+    </div>
+}
+
+@if (_pendingExtensions.Count > 0)
+{
+    <section class="extension-queue">
+        <div class="flex-between">
+            <div class="section-title" style="font-size: 0.98rem;">
+                <span class="status-dot status-dot-warn"></span>
+                Pending Customer Extension Requests
+                <span class="unread-pill">@_pendingExtensions.Count</span>
+            </div>
+            <span class="muted" style="font-size: 0.78rem;">Approve adds time &amp; prorated rate immediately</span>
+        </div>
+
+        <div class="extension-list">
+            @foreach (var ext in _pendingExtensions)
+            {
+                var busy = _busyExtensions.Contains(ext.Id);
+                <div class="extension-item">
+                    <div>
+                        <strong>@ext.PodName</strong>
+                        <span class="badge badge-violet" style="margin-left: 0.45rem;">+@DisplayFormatters.FormatDurationLabel(ext.RequestedMinutes)</span>
+                        <span class="mono" style="margin-left: 0.5rem; color: var(--emerald);">+@DisplayFormatters.Currency(ext.EstimatedAdditionalCost)</span>
+                        <span class="muted" style="font-size: 0.78rem; margin-left: 0.6rem;">
+                            Requested @DisplayFormatters.FormatLocalClock(ext.CreatedAtUtc)
+                        </span>
+                    </div>
+                    <div class="flex-row">
+                        <button class="btn btn-sm btn-emerald" disabled="@busy" @onclick="() => ResolveExtensionAsync(ext, true)">
+                            Approve
+                        </button>
+                        <button class="btn btn-sm btn-rose" disabled="@busy" @onclick="() => ResolveExtensionAsync(ext, false)">
+                            Decline
+                        </button>
+                    </div>
+                </div>
+            }
+        </div>
+    </section>
+}
+
+@if (_loading && _pods.Count == 0)
+{
+    <div class="card flex-row">
+        <span class="spinner-inline"></span>
+        <span class="muted">Loading Reception POS floor &amp; pantry queue...</span>
+    </div>
+}
+else
+{
+    <div class="dashboard-grid">
+        <!-- LEFT: LIVE POD FLOOR GRID -->
+        <section>
+            <div class="section-header">
+                <h1 class="section-title">
+                    Live Pod Floor
+                    <span class="badge badge-active">@_pods.Count(p => p.Status is PodStatus.Active or PodStatus.EndingSoon) / @_pods.Count Active</span>
+                </h1>
+                @if (_pods.Any(p => p.Status == PodStatus.EndingSoon))
+                {
+                    <span class="badge badge-ending">@_pods.Count(p => p.Status == PodStatus.EndingSoon) Ending Soon</span>
+                }
+            </div>
+
+            @if (_pods.Count == 0)
+            {
+                <div class="card">
+                    <p class="muted" style="margin: 0;">
+                        No pods found for this branch filter. <a href="/admin/pods">Create a pod in Pod Manager</a>.
+                    </p>
+                </div>
+            }
+            else
+            {
+                <div class="pod-grid">
+                    @foreach (var pod in _pods)
+                    {
+                        var session = pod.ActiveSession;
+                        var isBusy = _busyPods.Contains(pod.Id);
+                        var isEndingSoon = IsPodEndingSoon(pod);
+                        var remaining = GetRemainingTime(session);
+                        var progressPct = GetElapsedPercentage(session);
+                        var effectiveStatus = isEndingSoon && pod.Status == PodStatus.Active ? PodStatus.EndingSoon : pod.Status;
+
+                        <article class="pod-card @GetPodCardClass(effectiveStatus)">
+                            <div class="pod-card-top">
+                                <div>
+                                    <h2 class="pod-name">@pod.Name</h2>
+                                    <div class="pod-meta-row">
+                                        <span class="@DisplayFormatters.ConsoleBadgeClass(pod.ConsoleType)">
+                                            @DisplayFormatters.ConsoleLabel(pod.ConsoleType)
+                                        </span>
+                                        <span class="pod-rate">@DisplayFormatters.Currency(pod.HourlyRate)/hr</span>
+                                        <span class="muted" style="font-size: 0.72rem;">@pod.BranchId/@pod.LocationId</span>
+                                    </div>
+                                </div>
+
+                                <span class="@DisplayFormatters.PodStatusBadgeClass(effectiveStatus)">
+                                    @DisplayFormatters.PodStatusLabel(effectiveStatus)
+                                </span>
+                            </div>
+
+                            <div class="timer-box @(isEndingSoon ? "ending" : "")">
+                                @if (session is not null)
+                                {
+                                    <div class="flex-between">
+                                        <span class="muted" style="font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em;">
+                                            @(isEndingSoon ? "WARNING — ENDING SOON" : "TIME REMAINING")
+                                        </span>
+                                        <a href="/pod/@pod.QrSlug" target="_blank" style="font-size: 0.74rem;">QR Portal &nearr;</a>
+                                    </div>
+                                    <div class="timer-readout @(isEndingSoon ? "ending" : "")">
+                                        @DisplayFormatters.FormatCountdown(remaining)
+                                    </div>
+                                    <div class="timer-sub">
+                                        <span>Started @DisplayFormatters.FormatLocalClock(session.StartTimeUtc)</span>
+                                        <span>Ends @DisplayFormatters.FormatLocalClock(session.ScheduledEndTimeUtc)</span>
+                                    </div>
+                                    <div class="progress-track">
+                                        <div class="progress-fill @(isEndingSoon ? "ending" : "")" style="width: @progressPct%;"></div>
+                                    </div>
+                                }
+                                else
+                                {
+                                    <div class="flex-between">
+                                        <div class="timer-readout idle">
+                                            @(pod.Status == PodStatus.Maintenance ? "OFFLINE" : "READY")
+                                        </div>
+                                        <a href="/pod/@pod.QrSlug" target="_blank" style="font-size: 0.74rem;">QR Portal &nearr;</a>
+                                    </div>
+                                    <div class="timer-sub">
+                                        <span>@(pod.Status == PodStatus.Maintenance ? "Pod marked for maintenance" : "Select duration below to start session")</span>
+                                    </div>
+                                }
+                            </div>
+
+                            <div class="tab-summary-row">
+                                <div>
+                                    <span class="muted">Running Tab</span>
+                                    @if (session is not null && session.OrdersTotal > 0)
+                                    {
+                                        <span class="muted" style="font-size: 0.74rem; margin-left: 0.4rem;">
+                                            (Play @DisplayFormatters.Currency(session.TotalAmount) + F&amp;B @DisplayFormatters.Currency(session.OrdersTotal))
+                                        </span>
+                                    }
+                                </div>
+                                <span class="tab-amount">@DisplayFormatters.Currency(session?.TabTotal ?? pod.CurrentTabTotal)</span>
+                            </div>
+
+                            @if (session is not null)
+                            {
+                                <div class="action-row">
+                                    <button class="btn btn-sm btn-amber" disabled="@isBusy" @onclick="() => ExtendSessionAsync(pod, 30)">
+                                        +30m
+                                    </button>
+                                    <button class="btn btn-sm btn-amber" disabled="@isBusy" @onclick="() => ExtendSessionAsync(pod, 60)">
+                                        +1h
+                                    </button>
+                                    <button class="btn btn-sm btn-rose-solid" disabled="@isBusy" @onclick="() => EndSessionAsync(pod)">
+                                        Stop
+                                    </button>
+                                </div>
+                            }
+                            else if (pod.Status == PodStatus.Maintenance)
+                            {
+                                <div class="action-row">
+                                    <a class="btn btn-sm btn-ghost btn-block" href="/admin/pods">Manage Maintenance Status</a>
+                                </div>
+                            }
+                            else
+                            {
+                                <div class="action-row">
+                                    <button class="btn btn-sm btn-emerald" disabled="@isBusy" @onclick="() => StartSessionAsync(pod, 30)">
+                                        Start 30m
+                                    </button>
+                                    <button class="btn btn-sm btn-cyan" disabled="@isBusy" @onclick="() => StartSessionAsync(pod, 60)">
+                                        Start 1h
+                                    </button>
+                                    <button class="btn btn-sm" disabled="@isBusy" @onclick="() => StartSessionAsync(pod, 120)">
+                                        Start 2h
+                                    </button>
+                                </div>
+                            }
+                        </article>
+                    }
+                </div>
+            }
+        </section>
+
+        <!-- RIGHT: LIVE INCOMING F&B ORDER QUEUE (PANTRY PANEL) -->
+        <aside class="pantry-panel">
+            <div class="section-header" style="margin-bottom: 0.65rem;">
+                <h2 class="section-title">
+                    Pantry Orders
+                    @if (_unreadOrdersCount > 0)
+                    {
+                        <span class="unread-pill" title="New unread orders">@_unreadOrdersCount</span>
+                    }
+                </h2>
+
+                @if (_unreadOrdersCount > 0)
+                {
+                    <button class="btn btn-sm btn-ghost" @onclick="() => _unreadOrdersCount = 0">Clear</button>
+                }
+            </div>
+
+            <div class="flex-row mb-2">
+                <button class="chip @(!_showAllOrders ? "active" : "")" @onclick="() => _showAllOrders = false">
+                    Active (@_orders.Count(o => o.Status is OrderStatus.Pending or OrderStatus.Preparing))
+                </button>
+                <button class="chip @(_showAllOrders ? "active" : "")" @onclick="() => _showAllOrders = true">
+                    All Recent (@_orders.Count)
+                </button>
+            </div>
+
+            @{
+                var visibleOrders = _showAllOrders
+                    ? _orders
+                    : _orders.Where(o => o.Status is OrderStatus.Pending or OrderStatus.Preparing).ToList();
+            }
+
+            @if (visibleOrders.Count == 0)
+            {
+                <div class="card-subtle" style="text-align: center; padding: 1.5rem 1rem;">
+                    <div class="muted" style="font-size: 0.88rem;">No @(_showAllOrders ? "recent" : "open") F&amp;B orders.</div>
+                    <div class="form-hint">Customer QR orders arrive here live with an audio chime.</div>
+                </div>
+            }
+            else
+            {
+                <div class="order-list">
+                    @foreach (var order in visibleOrders)
+                    {
+                        var orderBusy = _busyOrders.Contains(order.Id);
+                        var isFresh = _freshOrderIds.Contains(order.Id);
+
+                        <div class="order-card @GetOrderCardClass(order.Status) @(isFresh ? "order-fresh" : "")">
+                            <div class="flex-between">
+                                <strong style="color: var(--cyan);">@order.PodName</strong>
+                                <span class="@DisplayFormatters.OrderStatusBadgeClass(order.Status)">@order.Status</span>
+                            </div>
+
+                            <div class="flex-between mt-1">
+                                <span style="font-weight: 700;">@order.Quantity&times; @order.ItemName</span>
+                                <span class="mono" style="color: var(--emerald); font-weight: 700;">@DisplayFormatters.Currency(order.TotalPrice)</span>
+                            </div>
+
+                            @if (!string.IsNullOrWhiteSpace(order.Notes))
+                            {
+                                <div class="order-note">Note: @order.Notes</div>
+                            }
+
+                            <div class="flex-between mt-1">
+                                <span class="muted" style="font-size: 0.74rem;">
+                                    @DisplayFormatters.FormatLocalClock(order.CreatedAtUtc)
+                                </span>
+
+                                <div class="flex-row">
+                                    @if (order.Status == OrderStatus.Pending)
+                                    {
+                                        <button class="btn btn-sm btn-cyan" disabled="@orderBusy" @onclick="() => UpdateOrderStatusAsync(order, OrderStatus.Preparing)">
+                                            Preparing
+                                        </button>
+                                        <button class="btn btn-sm btn-emerald" disabled="@orderBusy" @onclick="() => UpdateOrderStatusAsync(order, OrderStatus.Delivered)">
+                                            Delivered
+                                        </button>
+                                    }
+                                    else if (order.Status == OrderStatus.Preparing)
+                                    {
+                                        <button class="btn btn-sm btn-emerald" disabled="@orderBusy" @onclick="() => UpdateOrderStatusAsync(order, OrderStatus.Delivered)">
+                                            Delivered
+                                        </button>
+                                    }
+                                </div>
+                            </div>
+                        </div>
+                    }
+                </div>
+            }
+        </aside>
+    </div>
+}
+
+@code {
+    private readonly List<PodDto> _pods = new();
+    private readonly List<PodOrderDto> _orders = new();
+    private readonly List<ExtensionRequestDto> _pendingExtensions = new();
+    private readonly List<FiveMinuteWarningDto> _recentWarnings = new();
+    private readonly List<string> _availableBranches = new();
+
+    private readonly HashSet<Guid> _busyPods = new();
+    private readonly HashSet<Guid> _busyOrders = new();
+    private readonly HashSet<Guid> _busyExtensions = new();
+    private readonly HashSet<Guid> _freshOrderIds = new();
+
+    private string _selectedBranch = "all";
+    private string? _joinedBranchGroup;
+    private bool _loading = true;
+    private bool _isMuted = false;
+    private bool _showAllOrders = false;
+    private int _unreadOrdersCount = 0;
+    private string? _error;
+    private string? _toastMessage;
+
+    private TimeSpan _serverClockOffset = TimeSpan.Zero;
+    private CancellationTokenSource? _timerCts;
+    private HubConnectionState _hubState = HubConnectionState.Disconnected;
+
+    protected override async Task OnInitializedAsync()
+    {
+        SubscribeHubEvents();
+        await ReloadDashboardAsync();
+        await ConnectAndJoinBranchAsync(_selectedBranch);
+        StartLocalTicker();
+    }
+
+    private void SubscribeHubEvents()
+    {
+        Hub.ConnectionStateChanged += HandleConnectionStateChanged;
+        Hub.PodStatusChanged += HandlePodStatusChanged;
+        Hub.CountdownSync += HandleCountdownSync;
+        Hub.FiveMinuteWarning += HandleFiveMinuteWarning;
+        Hub.OrderReceived += HandleOrderReceived;
+        Hub.OrderStatusChanged += HandleOrderStatusChanged;
+        Hub.ExtensionRequested += HandleExtensionRequested;
+        Hub.ExtensionResolved += HandleExtensionResolved;
+    }
+
+    private async Task ConnectAndJoinBranchAsync(string branchSelection)
+    {
+        try
+        {
+            await Hub.EnsureConnectedAsync();
+            _hubState = Hub.ConnectionState;
+
+            var targetArg = branchSelection == "all" ? null : branchSelection;
+            if (_joinedBranchGroup is not null && !string.Equals(_joinedBranchGroup, branchSelection, StringComparison.OrdinalIgnoreCase))
+            {
+                var prevArg = _joinedBranchGroup == "all" ? null : _joinedBranchGroup;
+                await Hub.LeaveBranchGroupAsync(prevArg);
+            }
+
+            await Hub.JoinBranchGroupAsync(targetArg);
+            _joinedBranchGroup = branchSelection;
+        }
+        catch (Exception ex)
+        {
+            _hubState = Hub.ConnectionState;
+            _error = $"Live SignalR connection warning: {ex.Message}";
+        }
+    }
+
+    private async Task ReloadDashboardAsync()
+    {
+        _loading = true;
+        _error = null;
+
+        try
+        {
+            var branchArg = _selectedBranch == "all" ? null : _selectedBranch;
+            var snapshot = await ApiClient.GetDashboardAsync(branchArg);
+
+            UpdateClockOffset(snapshot.ServerUtcNow);
+
+            _availableBranches.Clear();
+            _availableBranches.AddRange(snapshot.AvailableBranches);
+
+            _pods.Clear();
+            _pods.AddRange(snapshot.Pods);
+
+            _orders.Clear();
+            _orders.AddRange(snapshot.ActiveOrders);
+
+            _pendingExtensions.Clear();
+            _pendingExtensions.AddRange(snapshot.PendingExtensionRequests);
+        }
+        catch (Exception ex)
+        {
+            _error = $"Failed to load dashboard: {ex.Message}";
+        }
+        finally
+        {
+            _loading = false;
+        }
+    }
+
+    private async Task OnBranchChangedAsync(ChangeEventArgs e)
+    {
+        var nextBranch = e.Value?.ToString() ?? "all";
+        if (string.Equals(_selectedBranch, nextBranch, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        _selectedBranch = nextBranch;
+        _recentWarnings.Clear();
+        await ReloadDashboardAsync();
+        await ConnectAndJoinBranchAsync(_selectedBranch);
+    }
+
+    private async Task ToggleMuteAsync()
+    {
+        _isMuted = !_isMuted;
+        if (!_isMuted)
+        {
+            await JsInterop.UnlockAudioAsync();
+            await JsInterop.PlayChimeAsync("success");
+        }
+    }
+
+    private async Task StartSessionAsync(PodDto pod, int durationMinutes)
+    {
+        if (!_busyPods.Add(pod.Id)) return;
+        _error = null;
+        await JsInterop.UnlockAudioAsync();
+
+        try
+        {
+            var session = await ApiClient.StartSessionAsync(new StartSessionRequest
+            {
+                PodId = pod.Id,
+                DurationMinutes = durationMinutes
+            });
+
+            UpdateClockOffset(session.ServerUtcNow);
+            pod.ActiveSession = session;
+            pod.Status = PodStatus.Active;
+            pod.CurrentTabTotal = session.TabTotal;
+            _toastMessage = $"Started {DisplayFormatters.FormatDurationLabel(durationMinutes)} session on {pod.Name}.";
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busyPods.Remove(pod.Id);
+        }
+    }
+
+    private async Task ExtendSessionAsync(PodDto pod, int additionalMinutes)
+    {
+        if (pod.ActiveSession is null || !_busyPods.Add(pod.Id)) return;
+        _error = null;
+
+        try
+        {
+            var session = await ApiClient.ExtendSessionAsync(
+                pod.ActiveSession.Id,
+                new ExtendSessionRequest { AdditionalMinutes = additionalMinutes });
+
+            UpdateClockOffset(session.ServerUtcNow);
+            pod.ActiveSession = session;
+            pod.CurrentTabTotal = session.TabTotal;
+            if (!session.FiveMinuteWarningSent)
+            {
+                pod.Status = PodStatus.Active;
+                _recentWarnings.RemoveAll(w => w.PodId == pod.Id);
+            }
+
+            _toastMessage = $"Extended {pod.Name} by +{DisplayFormatters.FormatDurationLabel(additionalMinutes)}.";
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busyPods.Remove(pod.Id);
+        }
+    }
+
+    private async Task EndSessionAsync(PodDto pod)
+    {
+        if (pod.ActiveSession is null || !_busyPods.Add(pod.Id)) return;
+        _error = null;
+
+        try
+        {
+            var ended = await ApiClient.EndSessionAsync(pod.ActiveSession.Id, new EndSessionRequest { Cancel = false });
+            UpdateClockOffset(ended.ServerUtcNow);
+            pod.ActiveSession = null;
+            pod.Status = PodStatus.Available;
+            pod.CurrentTabTotal = 0m;
+            _recentWarnings.RemoveAll(w => w.PodId == pod.Id);
+            _pendingExtensions.RemoveAll(r => r.PodId == pod.Id);
+            _toastMessage = $"Ended session on {pod.Name}. Final tab: {DisplayFormatters.Currency(ended.TabTotal)}.";
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busyPods.Remove(pod.Id);
+        }
+    }
+
+    private async Task ResolveExtensionAsync(ExtensionRequestDto ext, bool approve)
+    {
+        if (!_busyExtensions.Add(ext.Id)) return;
+        _error = null;
+
+        try
+        {
+            if (approve)
+            {
+                await ApiClient.ApproveExtensionRequestAsync(ext.Id);
+                _toastMessage = $"Approved +{DisplayFormatters.FormatDurationLabel(ext.RequestedMinutes)} for {ext.PodName}.";
+            }
+            else
+            {
+                await ApiClient.DeclineExtensionRequestAsync(ext.Id);
+                _toastMessage = $"Declined extension request for {ext.PodName}.";
+            }
+
+            _pendingExtensions.RemoveAll(r => r.Id == ext.Id);
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busyExtensions.Remove(ext.Id);
+        }
+    }
+
+    private async Task UpdateOrderStatusAsync(PodOrderDto order, OrderStatus nextStatus)
+    {
+        if (!_busyOrders.Add(order.Id)) return;
+        _error = null;
+
+        try
+        {
+            var updated = await ApiClient.UpdateOrderStatusAsync(order.Id, new UpdateOrderStatusRequest
+            {
+                Status = nextStatus
+            });
+
+            UpsertOrder(updated);
+            _freshOrderIds.Remove(order.Id);
+            if (_unreadOrdersCount > 0)
+            {
+                _unreadOrdersCount--;
+            }
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _busyOrders.Remove(order.Id);
+        }
+    }
+
+    private void StartLocalTicker()
+    {
+        _timerCts = new CancellationTokenSource();
+        var token = _timerCts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+            try
+            {
+                while (await timer.WaitForNextTickAsync(token))
+                {
+                    if (_pods.Any(p => p.ActiveSession is not null))
+                    {
+                        await InvokeAsync(StateHasChanged);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Component disposed cleanly.
+            }
+        }, token);
+    }
+
+    private void HandleConnectionStateChanged(HubConnectionState state)
+    {
+        _ = InvokeAsync(() =>
+        {
+            _hubState = state;
+            StateHasChanged();
+        });
+    }
+
+    private void HandlePodStatusChanged(PodStatusChangedDto dto)
+    {
+        if (!MatchesSelectedBranch(dto.BranchId)) return;
+
+        _ = InvokeAsync(async () =>
+        {
+            UpdateClockOffset(dto.ServerUtcNow);
+
+            var pod = _pods.FirstOrDefault(p => p.Id == dto.PodId);
+            if (pod is null)
+            {
+                await ReloadDashboardAsync();
+                StateHasChanged();
+                return;
+            }
+
+            pod.Name = dto.PodName;
+            pod.QrSlug = dto.QrSlug;
+            pod.Status = dto.Status;
+            pod.ActiveSession = dto.ActiveSession;
+            pod.CurrentTabTotal = dto.CurrentTabTotal;
+
+            if (dto.Status != PodStatus.EndingSoon)
+            {
+                _recentWarnings.RemoveAll(w => w.PodId == dto.PodId);
+            }
+
+            StateHasChanged();
+        });
+    }
+
+    private void HandleCountdownSync(CountdownSyncDto dto)
+    {
+        if (!MatchesSelectedBranch(dto.BranchId)) return;
+
+        _ = InvokeAsync(() =>
+        {
+            UpdateClockOffset(dto.ServerUtcNow);
+
+            var pod = _pods.FirstOrDefault(p => p.Id == dto.PodId);
+            if (pod is not null)
+            {
+                pod.Status = dto.PodStatus;
+                if (pod.ActiveSession is not null && pod.ActiveSession.Id == dto.GameSessionId)
+                {
+                    pod.ActiveSession.ScheduledEndTimeUtc = dto.ScheduledEndTimeUtc;
+                    pod.ActiveSession.StartTimeUtc = dto.StartTimeUtc;
+                    pod.ActiveSession.FiveMinuteWarningSent = dto.FiveMinuteWarningSent;
+                    pod.ActiveSession.ServerUtcNow = dto.ServerUtcNow;
+                }
+            }
+
+            StateHasChanged();
+        });
+    }
+
+    private void HandleFiveMinuteWarning(FiveMinuteWarningDto dto)
+    {
+        if (!MatchesSelectedBranch(dto.BranchId)) return;
+
+        _ = InvokeAsync(async () =>
+        {
+            UpdateClockOffset(dto.ServerUtcNow);
+
+            var pod = _pods.FirstOrDefault(p => p.Id == dto.PodId);
+            if (pod is not null)
+            {
+                pod.Status = PodStatus.EndingSoon;
+                if (pod.ActiveSession is not null)
+                {
+                    pod.ActiveSession.ScheduledEndTimeUtc = dto.ScheduledEndTimeUtc;
+                    pod.ActiveSession.FiveMinuteWarningSent = true;
+                }
+            }
+
+            _recentWarnings.RemoveAll(w => w.PodId == dto.PodId);
+            _recentWarnings.Insert(0, dto);
+
+            if (!_isMuted)
+            {
+                await JsInterop.PlayChimeAsync("warning");
+            }
+
+            StateHasChanged();
+        });
+    }
+
+    private void HandleOrderReceived(PodOrderDto order)
+    {
+        if (!MatchesSelectedBranch(order.BranchId)) return;
+
+        _ = InvokeAsync(async () =>
+        {
+            var isNew = _orders.All(o => o.Id != order.Id);
+            UpsertOrder(order);
+
+            if (isNew)
+            {
+                _unreadOrdersCount++;
+                _freshOrderIds.Add(order.Id);
+
+                if (!_isMuted)
+                {
+                    await JsInterop.PlayChimeAsync("order");
+                }
+            }
+
+            StateHasChanged();
+        });
+    }
+
+    private void HandleOrderStatusChanged(PodOrderDto order)
+    {
+        if (!MatchesSelectedBranch(order.BranchId)) return;
+
+        _ = InvokeAsync(() =>
+        {
+            UpsertOrder(order);
+            if (order.Status is OrderStatus.Delivered or OrderStatus.Cancelled)
+            {
+                _freshOrderIds.Remove(order.Id);
+            }
+
+            StateHasChanged();
+        });
+    }
+
+    private void HandleExtensionRequested(ExtensionRequestDto request)
+    {
+        if (!MatchesSelectedBranch(request.BranchId)) return;
+
+        _ = InvokeAsync(async () =>
+        {
+            if (request.Status == ExtensionRequestStatus.Pending)
+            {
+                var isNew = _pendingExtensions.All(r => r.Id != request.Id);
+                _pendingExtensions.RemoveAll(r => r.Id == request.Id);
+                _pendingExtensions.Add(request);
+
+                if (isNew && !_isMuted)
+                {
+                    await JsInterop.PlayChimeAsync("extension");
+                }
+            }
+
+            StateHasChanged();
+        });
+    }
+
+    private void HandleExtensionResolved(ExtensionRequestDto request)
+    {
+        if (!MatchesSelectedBranch(request.BranchId)) return;
+
+        _ = InvokeAsync(() =>
+        {
+            _pendingExtensions.RemoveAll(r => r.Id == request.Id);
+            StateHasChanged();
+        });
+    }
+
+    private void UpsertOrder(PodOrderDto order)
+    {
+        var idx = _orders.FindIndex(o => o.Id == order.Id);
+        if (idx >= 0)
+        {
+            _orders[idx] = order;
+        }
+        else
+        {
+            _orders.Insert(0, order);
+        }
+    }
+
+    private bool MatchesSelectedBranch(string? branchId)
+    {
+        if (string.Equals(_selectedBranch, "all", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return string.Equals(_selectedBranch, branchId, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void UpdateClockOffset(DateTime serverUtcNow)
+    {
+        if (serverUtcNow != default)
+        {
+            _serverClockOffset = DisplayFormatters.EnsureUtc(serverUtcNow) - DateTime.UtcNow;
+        }
+    }
+
+    private DateTime CurrentServerUtc => DateTime.UtcNow + _serverClockOffset;
+
+    private TimeSpan GetRemainingTime(ActiveSessionDto? session)
+    {
+        if (session is null)
+        {
+            return TimeSpan.Zero;
+        }
+
+        var remaining = DisplayFormatters.EnsureUtc(session.ScheduledEndTimeUtc) - CurrentServerUtc;
+        return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+    }
+
+    private bool IsPodEndingSoon(PodDto pod)
+    {
+        if (pod.Status == PodStatus.EndingSoon)
+        {
+            return true;
+        }
+
+        if (pod.ActiveSession is null)
+        {
+            return false;
+        }
+
+        var remaining = GetRemainingTime(pod.ActiveSession);
+        return pod.ActiveSession.FiveMinuteWarningSent || (remaining > TimeSpan.Zero && remaining <= TimeSpan.FromMinutes(5));
+    }
+
+    private int GetElapsedPercentage(ActiveSessionDto? session)
+    {
+        if (session is null) return 0;
+
+        var start = DisplayFormatters.EnsureUtc(session.StartTimeUtc);
+        var end = DisplayFormatters.EnsureUtc(session.ScheduledEndTimeUtc);
+        var total = (end - start).TotalSeconds;
+        if (total <= 0) return 100;
+
+        var remaining = Math.Max(0, (end - CurrentServerUtc).TotalSeconds);
+        var pctRemaining = (int)Math.Round(Math.Clamp(remaining / total * 100.0, 0, 100));
+        return pctRemaining;
+    }
+
+    private static string GetPodCardClass(PodStatus status) => status switch
+    {
+        PodStatus.Active => "status-active",
+        PodStatus.EndingSoon => "status-ending",
+        PodStatus.Maintenance => "status-maintenance",
+        _ => string.Empty
+    };
+
+    private static string GetOrderCardClass(OrderStatus status) => status switch
+    {
+        OrderStatus.Pending => "order-pending",
+        OrderStatus.Preparing => "order-preparing",
+        OrderStatus.Delivered => "order-delivered",
+        _ => string.Empty
+    };
+
+    private string GetConnectionLabel() => _hubState switch
+    {
+        HubConnectionState.Connected => "SIGNALR LIVE",
+        HubConnectionState.Reconnecting => "RECONNECTING",
+        HubConnectionState.Connecting => "CONNECTING",
+        _ => "OFFLINE"
+    };
+
+    private string GetConnectionBadgeClass() => _hubState switch
+    {
+        HubConnectionState.Connected => "badge-available",
+        HubConnectionState.Reconnecting or HubConnectionState.Connecting => "badge-amber",
+        _ => "badge-ending"
+    };
+
+    private string GetConnectionDotClass() => _hubState switch
+    {
+        HubConnectionState.Connected => "status-dot-live",
+        HubConnectionState.Reconnecting or HubConnectionState.Connecting => "status-dot-warn",
+        _ => "status-dot-off"
+    };
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_timerCts is not null)
+        {
+            await _timerCts.CancelAsync();
+            _timerCts.Dispose();
+            _timerCts = null;
+        }
+
+        Hub.ConnectionStateChanged -= HandleConnectionStateChanged;
+        Hub.PodStatusChanged -= HandlePodStatusChanged;
+        Hub.CountdownSync -= HandleCountdownSync;
+        Hub.FiveMinuteWarning -= HandleFiveMinuteWarning;
+        Hub.OrderReceived -= HandleOrderReceived;
+        Hub.OrderStatusChanged -= HandleOrderStatusChanged;
+        Hub.ExtensionRequested -= HandleExtensionRequested;
+        Hub.ExtensionResolved -= HandleExtensionResolved;
+
+        if (_joinedBranchGroup is not null)
+        {
+            var prevArg = _joinedBranchGroup == "all" ? null : _joinedBranchGroup;
+            try
+            {
+                await Hub.LeaveBranchGroupAsync(prevArg);
+            }
+            catch
+            {
+                // Safe cleanup on navigation away.
+            }
+        }
+    }
+}

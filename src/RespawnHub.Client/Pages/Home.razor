@@ -1,0 +1,132 @@
+@page "/"
+@inject LoungeApiClient ApiClient
+
+<PageTitle>RESPAWN // Console Lounge Hub</PageTitle>
+
+<section class="hero-panel">
+    <div class="hero-eyebrow">RESPAWN // CONSOLE GAME HUB</div>
+    <h1 class="hero-title">Reception POS, Safe IoT Timers &amp; Live Pod QR Portals</h1>
+    <p class="hero-desc">
+        Run your gaming lounge from one fast control surface — start and extend sessions in one tap,
+        auto-sleep TVs cleanly via HDMI-CEC when time expires, and let players order snacks or request extensions
+        straight from their table QR code.
+    </p>
+    <div class="hero-actions">
+        <a class="btn btn-cyan btn-lg" href="/admin">Open Reception POS</a>
+        <a class="btn btn-lg" href="/admin/pods">Manage Pods &amp; QR Cards</a>
+    </div>
+</section>
+
+@if (!string.IsNullOrWhiteSpace(_error))
+{
+    <div class="alert-banner alert-error">
+        <span>@_error</span>
+        <button class="btn btn-sm" @onclick="LoadOverviewAsync">Retry</button>
+    </div>
+}
+
+@if (_loading)
+{
+    <div class="card flex-row">
+        <span class="spinner-inline"></span>
+        <span class="muted">Loading live lounge floor overview...</span>
+    </div>
+}
+else if (_dashboard is not null)
+{
+    var activeCount = _dashboard.Pods.Count(p => p.Status is PodStatus.Active or PodStatus.EndingSoon);
+    var availableCount = _dashboard.Pods.Count(p => p.Status == PodStatus.Available);
+    var openOrdersCount = _dashboard.ActiveOrders.Count(o => o.Status is OrderStatus.Pending or OrderStatus.Preparing);
+
+    <section class="kpi-grid">
+        <div class="kpi-card">
+            <div class="kpi-label">Total Pods</div>
+            <div class="kpi-value">@_dashboard.Pods.Count</div>
+        </div>
+        <div class="kpi-card">
+            <div class="kpi-label">Active Sessions</div>
+            <div class="kpi-value" style="color: var(--cyan);">@activeCount</div>
+        </div>
+        <div class="kpi-card">
+            <div class="kpi-label">Available Now</div>
+            <div class="kpi-value" style="color: var(--emerald);">@availableCount</div>
+        </div>
+        <div class="kpi-card">
+            <div class="kpi-label">Open Pantry Orders</div>
+            <div class="kpi-value" style="color: var(--amber);">@openOrdersCount</div>
+        </div>
+    </section>
+
+    <section>
+        <div class="section-header">
+            <h2 class="section-title">Live Pod Customer QR Previews</h2>
+            <a class="btn btn-sm btn-ghost" href="/admin/pods">Print QR Cards &rarr;</a>
+        </div>
+
+        @if (_dashboard.Pods.Count == 0)
+        {
+            <div class="card">
+                <p class="muted" style="margin: 0;">No pods configured yet. Head to <a href="/admin/pods">Pods &amp; QR Studio</a> to add your first pod.</p>
+            </div>
+        }
+        else
+        {
+            <div class="pod-grid">
+                @foreach (var pod in _dashboard.Pods)
+                {
+                    <div class="pod-card @(pod.Status == PodStatus.Active ? "status-active" : pod.Status == PodStatus.EndingSoon ? "status-ending" : "")">
+                        <div class="pod-card-top">
+                            <div>
+                                <h3 class="pod-name">@pod.Name</h3>
+                                <div class="pod-meta-row">
+                                    <span class="@DisplayFormatters.ConsoleBadgeClass(pod.ConsoleType)">
+                                        @DisplayFormatters.ConsoleLabel(pod.ConsoleType)
+                                    </span>
+                                    <span class="pod-rate">@DisplayFormatters.Currency(pod.HourlyRate)/hr</span>
+                                </div>
+                            </div>
+                            <span class="@DisplayFormatters.PodStatusBadgeClass(pod.Status)">
+                                @DisplayFormatters.PodStatusLabel(pod.Status)
+                            </span>
+                        </div>
+
+                        <div class="flex-between">
+                            <span class="code-chip">/pod/@pod.QrSlug</span>
+                            <a class="btn btn-sm btn-cyan" href="/pod/@pod.QrSlug">Open QR View &rarr;</a>
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+    </section>
+}
+
+@code {
+    private AdminDashboardDto? _dashboard;
+    private bool _loading = true;
+    private string? _error;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await LoadOverviewAsync();
+    }
+
+    private async Task LoadOverviewAsync()
+    {
+        _loading = true;
+        _error = null;
+
+        try
+        {
+            _dashboard = await ApiClient.GetDashboardAsync();
+        }
+        catch (Exception ex)
+        {
+            _error = $"Could not reach lounge API: {ex.Message}";
+        }
+        finally
+        {
+            _loading = false;
+        }
+    }
+}
